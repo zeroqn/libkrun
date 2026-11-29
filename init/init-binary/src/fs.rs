@@ -175,6 +175,15 @@ fn mount_root_overlay(
     )
     .context("mount the block root read-only as the overlay lower")?;
 
+    // A btrfs image whose tree holds neither a store nor a bin directory cannot
+    // be anyone's root: it mounts, so the mount error never appears, and the boot
+    // then dies somewhere further on with a message naming neither the image nor
+    // the reason (arms `refusals`, notes/11).
+    let has_tree = Path::new("/lower/bin").exists() || Path::new("/lower/nix").exists();
+    if !has_tree {
+        bail!("the root image has no /bin and no /nix, so it cannot be a guest root");
+    }
+
     let upper_opts = format!("mode=0755,size={upper_mib}M");
     mount::mount(
         Some("tmpfs"),

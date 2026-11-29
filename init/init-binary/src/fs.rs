@@ -1,6 +1,7 @@
 use std::env;
 use std::fs::{self, File, Permissions};
 use std::io::{self, BufRead, BufReader};
+use std::path::Path;
 use std::os::unix::fs::{self as unix_fs, PermissionsExt};
 
 use anyhow::{Context, bail};
@@ -147,6 +148,120 @@ pub fn try_mount(
     bail!("no supported filesystem found for {source}")
 }
 
+/// Compose the block root as a read-only lower with a tmpfs upper, then pivot
+/// into the overlay.
+///
+/// The lower, the tmpfs and the overlay all live in the bootstrap root, which
+/// the move below shadows: after `MS_MOVE /newroot /` and the chroot they are
+/// unreachable, and the overlay holds its own references to them.
+fn mount_root_overlay(
+    device: &str,
+    fstype: Option<&str>,
+    options: Option<&str>,
+    upper_mib: u64,
+) -> anyhow::Result<()> {
+    for dir in ["/lower", "/upper", "/newroot"] {
+        fs::create_dir_all(dir).with_context(|| format!("create {dir}"))?;
+    }
+
+    // The image is the lower and must never accept a write: the flag, not only
+    // the caller's option string, is what makes it read-only.
+    try_mount(
+        device,
+        "/lower",
+        fstype,
+        MsFlags::MS_RDONLY | MsFlags::MS_NODEV,
+        options,
+    )
+    .context("mount the block root read-only as the overlay lower")?;
+
+    let upper_opts = format!("mode=0755,size={upper_mib}M");
+    mount::mount(
+        Some("tmpfs"),
+        "/upper",
+        Some("tmpfs"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+        Some(upper_opts.as_str()),
+    )
+    .context("mount the tmpfs that carries the overlay's upper and work")?;
+
+    fs::create_dir_all("/upper/upper").context("create /upper/upper")?;
+    fs::create_dir_all("/upper/work").context("create /upper/work")?;
+
+    // `redirect_dir=on` because a task renames directories that live in the
+    // lower (a package manager moving a tree, a build's `mv`); without it the
+    // rename fails EXDEV. `index=off` is left at the default: an index costs
+    // upper space for a feature a disposable root does not need.
+    let data = "lowerdir=/lower,upperdir=/upper/upper,workdir=/upper/work,redirect_dir=on";
+    mount::mount(
+        Some("overlay"),
+        "/newroot",
+        Some("overlay"),
+        MsFlags::empty(),
+        Some(data),
+    )
+    .context("compose the root overlay")?;
+
+    // The farm's `/bin`, `/lib` and friends are symlinks into `/nix/store`, so a
+    // guest pivoted into the image cannot run anything until the store is
+    // reachable. The bootstrap root is where the host's store arrived, so keep it
+    // visible inside the new root and bind its `/nix` into place: this is the
+    // rendezvous in miniature, and the general form (a subdirectory per host
+    // path, mounted by the guest init) is the design in
+    // docs/wayfinder/guest-root-on-blk.
+    let host_root = "/newroot/cang-share";
+    fs::create_dir_all(host_root).context("create the rendezvous mountpoint")?;
+    mount::mount(
+        Some("/"),
+        host_root,
+        None::<&str>,
+        MsFlags::MS_BIND | MsFlags::MS_REC,
+        None::<&str>,
+    )
+    .context("bind the bootstrap root into the new root as the rendezvous")?;
+
+    unistd::chdir("/newroot").context("chdir /newroot")?;
+
+    mount::mount(Some("."), "/", None::<&str>, MsFlags::MS_MOVE, None::<&str>)
+        .context("pivot root MS_MOVE")?;
+
+    unistd::chroot(".").context("chroot after overlay pivot")?;
+
+    // Re-mount standard filesystems now that we're in the new root.
+    mount_filesystems()?;
+
+    // The guest paths this launch still serves through the share: everything the
+    // launch plan needed to see from the host, plus the store the farm's symlinks
+    // resolve to. Each target is created on the upper first, then bound from the
+    // rendezvous, so an empty target can never look like a mounted one - the
+    // mount either succeeds or the boot fails.
+    let mut targets: Vec<String> = vec!["/nix".to_owned()];
+    if let Ok(list) = env::var("KRUN_BLOCK_ROOT_BIND") {
+        for target in list.split(',') {
+            let target = target.trim();
+            if target.starts_with('/') && !targets.iter().any(|known| known == target) {
+                targets.push(target.to_owned());
+            }
+        }
+    }
+    for target in &targets {
+        let source = format!("/cang-share{target}");
+        if !Path::new(&source).exists() {
+            bail!("the launch asked for {target} but the share has no {source}");
+        }
+        fs::create_dir_all(target).with_context(|| format!("create {target} on the upper"))?;
+        mount::mount(
+            Some(source.as_str()),
+            target.as_str(),
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_REC,
+            None::<&str>,
+        )
+        .with_context(|| format!("bind the rendezvous {source} to {target}"))?;
+    }
+
+    Ok(())
+}
 /// Handle KRUN_BLOCK_ROOT_DEVICE: mount the block device at /newroot,
 /// ask the virtiofs device to remove the temporary root, then pivot.
 pub fn mount_block_root_device() -> anyhow::Result<()> {
@@ -155,10 +270,23 @@ pub fn mount_block_root_device() -> anyhow::Result<()> {
     };
     let krun_root = krun_root.to_string_lossy().into_owned();
 
-    fs::create_dir_all("/newroot").context("create /newroot")?;
-
     let fstype = env::var("KRUN_BLOCK_ROOT_FSTYPE").ok();
     let options = env::var("KRUN_BLOCK_ROOT_OPTIONS").ok();
+
+    // An upper size turns the block root into the *lower* of an overlay whose
+    // writable layer is a tmpfs of that many MiB: a task's writes never reach
+    // the image, and they die with the guest. The overlay has to be composed
+    // before the move, and its upper and work directories have to be two
+    // directories of ONE tmpfs mount (overlayfs refuses otherwise).
+    if let Some(upper_mib) = env::var("KRUN_BLOCK_ROOT_UPPER_MIB")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value > 0)
+    {
+        return mount_root_overlay(&krun_root, fstype.as_deref(), options.as_deref(), upper_mib);
+    }
+
+    fs::create_dir_all("/newroot").context("create /newroot")?;
 
     try_mount(
         &krun_root,

@@ -380,6 +380,40 @@ impl Builder {
         self
     }
 
+    /// Compose the block root as an overlay: the device set by
+    /// [`Self::set_root_disk_remount`] becomes a read-only lower, and a tmpfs of
+    /// `upper_mib` mebibytes carries the writable upper and work directories.
+    ///
+    /// Call this *after* `set_root_disk_remount`, which clears every
+    /// `KRUN_BLOCK_ROOT_*` variable it owns.
+    pub fn set_root_overlay(mut self, upper_mib: u64, bind_targets: &[&str]) -> Self {
+        self.inner
+            .process
+            .env
+            .retain(|e| !e.starts_with("KRUN_BLOCK_ROOT_UPPER_MIB="));
+        self.inner
+            .process
+            .env
+            .retain(|e| !e.starts_with("KRUN_BLOCK_ROOT_BIND="));
+        if upper_mib > 0 {
+            self.inner
+                .process
+                .env
+                .push(format!("KRUN_BLOCK_ROOT_UPPER_MIB={upper_mib}"));
+        }
+        // Guest paths, not host paths: each one is bound from the same place
+        // inside the bootstrap root (`/.cang-host<target>`), so the list is what
+        // the launch still serves over the share. A target with a comma in it is
+        // not supported - no cang mount has one.
+        if !bind_targets.is_empty() {
+            self.inner
+                .process
+                .env
+                .push(format!("KRUN_BLOCK_ROOT_BIND={}", bind_targets.join(",")));
+        }
+        self
+    }
+
     /// Consume the builder, serialize the config, and return the
     /// finished [`Config`].
     pub fn build(mut self) -> Config {

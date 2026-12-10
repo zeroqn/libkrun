@@ -157,8 +157,9 @@ impl Port {
         });
 
         let tx_thread = output.map(|output| {
+            let stopfd = stopfd.try_clone().unwrap();
             let stop = stop.clone();
-            thread::spawn(move || process_tx(mem, tx_queue, interrupt, output, stop))
+            thread::spawn(move || process_tx(mem, tx_queue, interrupt, output, stopfd, stop))
         });
 
         self.state = PortState::Active {
@@ -178,6 +179,11 @@ impl Port {
         } = &mut self.state
         {
             stop.store(true, Ordering::Release);
+            // Before the joins, not after: a TX thread parked waiting for a host
+            // that stopped draining is only reachable through this fd, and the
+            // join below cannot finish until it returns. The counter stays
+            // readable, so the RX thread's own poll sees the same signal.
+            stopfd.write(1).unwrap();
             if let Some(tx_thread) = mem::take(tx_thread) {
                 tx_thread.thread().unpark();
                 if let Err(e) = tx_thread.join() {
@@ -187,7 +193,6 @@ impl Port {
                     )
                 }
             }
-            stopfd.write(1).unwrap();
             if let Some(rx_thread) = mem::take(rx_thread) {
                 rx_thread.thread().unpark();
                 if let Err(e) = rx_thread.join() {

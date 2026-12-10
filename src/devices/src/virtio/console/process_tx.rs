@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::{io, thread};
+use utils::eventfd::EventFd;
 
 use vm_memory::{GuestMemoryBackend, GuestMemoryError, GuestMemoryMmap, GuestMemoryRegion};
 
@@ -12,9 +13,17 @@ pub(crate) fn process_tx(
     mut queue: Queue,
     interrupt: InterruptTransport,
     output: Arc<Mutex<Box<dyn PortOutput + Send>>>,
+    stopfd: EventFd,
     stop: Arc<AtomicBool>,
 ) {
     loop {
+        // Checked before the pop, mirroring `process_rx`: once the wait below can
+        // return because the port is stopping, a ring the guest keeps populated
+        // would otherwise cycle write/wait/undo without ever reaching the check
+        // inside `pop_head_blocking`.
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
         let Some(head) = pop_head_blocking(&mut queue, &mem, &interrupt, &stop) else {
             return;
         };
@@ -24,7 +33,13 @@ pub(crate) fn process_tx(
 
         for desc in head.into_iter().readable() {
             let desc_len = desc.len as usize;
-            match write_desc_to_output(desc, output.lock().unwrap().as_mut(), &interrupt) {
+            match write_desc_to_output(
+                desc,
+                output.lock().unwrap().as_mut(),
+                &interrupt,
+                &stopfd,
+                &stop,
+            ) {
                 Ok(0) => {
                     break;
                 }
@@ -82,6 +97,8 @@ fn write_desc_to_output(
     desc: DescriptorChain,
     output: &mut (dyn PortOutput + Send),
     interrupt: &InterruptTransport,
+    stopfd: &EventFd,
+    stop: &AtomicBool,
 ) -> Result<usize, GuestMemoryError> {
     // TODO: Switch to using `get_slices()` with the next vm-memory
     //       bump.
@@ -98,7 +115,14 @@ fn write_desc_to_output(
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         log::trace!("Tx wait for output (would block)");
                         interrupt.signal_used_queue();
-                        output.wait_until_writable();
+                        output.wait_until_writable(Some(stopfd));
+                        // A stopping port released the wait; report "nothing written"
+                        // so the caller returns the descriptor and leaves through
+                        // `pop_head_blocking`'s own stop check instead of retrying a
+                        // peer that is never going to read.
+                        if stop.load(Ordering::Acquire) {
+                            break Ok(0);
+                        }
                     }
                     Err(e) => break Err(GuestMemoryError::IOError(e)),
                 }

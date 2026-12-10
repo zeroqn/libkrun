@@ -26,7 +26,12 @@ pub trait PortInput {
 pub trait PortOutput {
     fn write_volatile(&mut self, buf: &VolatileSlice) -> Result<usize, io::Error>;
 
-    fn wait_until_writable(&self);
+    /// Wait until the sink accepts more bytes, or until the port is stopping.
+    ///
+    /// A host sink that stops draining parks this call, and the TX thread is
+    /// joined on `Port::shutdown` - so the stop signal has to reach the wait or
+    /// teardown waits for a peer that will never read again.
+    fn wait_until_writable(&self, stopfd: Option<&EventFd>);
 }
 
 /// Terminal properties associated with this port
@@ -88,7 +93,7 @@ impl PortOutput for PortOutputLog {
         Ok(buf.len())
     }
 
-    fn wait_until_writable(&self) {}
+    fn wait_until_writable(&self, _stopfd: Option<&EventFd>) {}
 }
 
 pub struct PortInputEmpty {}

@@ -223,10 +223,11 @@ impl PortOutput for PortOutputHandle {
         }
     }
 
-    fn wait_until_writable(&self) {
+    fn wait_until_writable(&self, _stopfd: Option<&EventFd>) {
         // Because WriteFile is blocking, `write_volatile` will natively pause the
-        // thread until space is available. It will never return io::ErrorKind::WouldBlock.
-        // Therefore, `process_tx` will never invoke this function on Windows.
+        // thread until space is available. It will never return io::ErrorKind::WouldBlock,
+        // so `process_tx` never reaches this wait on Windows - and the stop fd
+        // cannot interrupt a `WriteFile` that is already in flight.
     }
 }
 

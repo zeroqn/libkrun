@@ -145,8 +145,16 @@ impl PortOutput for PortOutputFd {
         })
     }
 
-    fn wait_until_writable(&self) {
-        let mut poll_fds = [PollFd::new(self.0.as_fd(), PollFlags::POLLOUT)];
+    fn wait_until_writable(&self, stopfd: Option<&EventFd>) {
+        // Both events, one wait: a host that stopped reading must not be able to
+        // hold the TX thread past `Port::shutdown`, which joins it.
+        let mut poll_fds = Vec::with_capacity(2);
+        poll_fds.push(PollFd::new(self.0.as_fd(), PollFlags::POLLOUT));
+        if let Some(stopfd) = stopfd {
+            // SAFETY: we trust stopfd won't go away to avoid a dup call here.
+            let stop_bfd = unsafe { BorrowedFd::borrow_raw(stopfd.as_raw_fd()) };
+            poll_fds.push(PollFd::new(stop_bfd, PollFlags::POLLIN));
+        }
         poll(&mut poll_fds, PollTimeout::NONE).expect("Failed to poll");
     }
 }
@@ -243,3 +251,97 @@ struct WS {
 }
 
 ioctl_read_bad!(tiocgwinsz, TIOCGWINSZ, WS);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    use std::time::Duration;
+
+    /// A write end whose reader never drains: `poll(POLLOUT)` on it blocks, which
+    /// is the state a host that stopped reading leaves the TX thread in.
+    ///
+    /// A pipe rather than a socketpair: a full pipe reports no `POLLOUT` and no
+    /// hangup while its read end is open, so the parked state is unambiguous.
+    fn blocked_output() -> (File, File) {
+        let mut fds = [0; 2];
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        assert_eq!(rc, 0, "pipe2: {}", io::Error::last_os_error());
+        // SAFETY: pipe2 filled two descriptors this call now owns.
+        let (mut writer, reader) =
+            unsafe { (File::from_raw_fd(fds[1]), File::from_raw_fd(fds[0])) };
+        let chunk = [7u8; 4096];
+        loop {
+            match std::io::Write::write(&mut writer, &chunk) {
+                Ok(_) => {}
+                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err) => panic!("fill the pipe: {err}"),
+            }
+        }
+        (writer, reader)
+    }
+
+    fn probe_writable(file: &File) -> i32 {
+        let mut pfd = [PollFd::new(file.as_fd(), PollFlags::POLLOUT)];
+        poll(&mut pfd, PollTimeout::ZERO).expect("probe writability")
+    }
+
+    #[test]
+    fn a_blocked_tx_wait_returns_when_the_port_stops() {
+        let (writer, _reader) = blocked_output();
+        assert_eq!(probe_writable(&writer), 0, "the pipe starts full");
+        let output = output_to_raw_fd_dup(writer.as_raw_fd()).expect("output");
+        let stopfd = EventFd::new(EFD_NONBLOCK).expect("stop fd");
+        let waker = stopfd.try_clone().expect("stop fd clone");
+        let (done_tx, done) = channel();
+        let wait = std::thread::spawn(move || {
+            output.wait_until_writable(Some(&stopfd));
+            let _ = done_tx.send(());
+        });
+
+        // Negative control: without the stop the wait really is parked, so a pass
+        // below cannot come from a wait that never blocked.
+        assert!(
+            matches!(
+                done.recv_timeout(Duration::from_millis(200)),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "the TX wait must be parked before the port stops"
+        );
+
+        waker.write(1).expect("signal the stop");
+        done.recv_timeout(Duration::from_secs(2))
+            .expect("a stopping port must release a blocked TX wait");
+        wait.join().expect("wait thread");
+    }
+
+    #[test]
+    fn a_blocked_tx_wait_still_returns_when_the_host_drains() {
+        let (writer, mut reader) = blocked_output();
+        assert_eq!(probe_writable(&writer), 0, "the pipe starts full");
+        let output = output_to_raw_fd_dup(writer.as_raw_fd()).expect("output");
+        let stopfd = EventFd::new(EFD_NONBLOCK).expect("stop fd");
+        let (done_tx, done) = channel();
+        let wait = std::thread::spawn(move || {
+            // Never signalled: only the host draining may release this wait.
+            output.wait_until_writable(Some(&stopfd));
+            let _ = done_tx.send(());
+        });
+
+        assert!(
+            matches!(
+                done.recv_timeout(Duration::from_millis(200)),
+                Err(RecvTimeoutError::Timeout)
+            ),
+            "the TX wait must be parked before the host drains"
+        );
+
+        let mut sink = [0u8; 4096];
+        reader.read(&mut sink).expect("drain the reader");
+        done.recv_timeout(Duration::from_secs(2))
+            .expect("a drained host must release the TX wait");
+        wait.join().expect("wait thread");
+    }
+}

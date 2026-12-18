@@ -157,6 +157,23 @@ impl BalloonControl {
             .map_err(|_| "balloon device state is poisoned".to_string())?;
         Ok(balloon.status())
     }
+
+    /// Guest page frames returned by the most recent clear and acknowledged on
+    /// the deflate queue. Migration exchanges and ambiguous transitions are
+    /// excluded and reported separately. Test-only consumers use this to match
+    /// one probe allocation against the final return set; production control
+    /// never requests it.
+    pub fn last_clear_return(&self) -> Result<(u64, bool, Vec<u32>), String> {
+        let balloon = self
+            .inner
+            .lock()
+            .map_err(|_| "balloon device state is poisoned".to_string())?;
+        Ok((
+            balloon.clear_return_epoch,
+            balloon.last_clear_return_ambiguous,
+            balloon.last_clear_returned.clone(),
+        ))
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -246,6 +263,10 @@ pub struct Balloon {
     pending_target: Option<PendingTarget>,
     ballooned: BTreeSet<u32>,
     migration_credits: u64,
+    last_clear_returned: Vec<u32>,
+    last_clear_return_ambiguous: bool,
+    migration_candidates: BTreeSet<u32>,
+    clear_return_epoch: u64,
     counters: BalloonCounters,
 }
 
@@ -275,6 +296,10 @@ impl Balloon {
             pending_target: None,
             ballooned: BTreeSet::new(),
             migration_credits: 0,
+            last_clear_returned: Vec::new(),
+            last_clear_return_ambiguous: false,
+            migration_candidates: BTreeSet::new(),
+            clear_return_epoch: 0,
             counters: BalloonCounters::default(),
         })
     }
@@ -569,9 +594,19 @@ impl Balloon {
             }
         }
         if self.config.num_pages != pending.pages {
+            let was_nonzero = self.config.num_pages != 0;
             self.config.num_pages = pending.pages;
             self.config_generation = self.config_generation.wrapping_add(1);
             self.migration_credits = 0;
+            if pending.pages == 0 && was_nonzero {
+                self.last_clear_returned.clear();
+                self.last_clear_return_ambiguous = false;
+                self.clear_return_epoch = self.clear_return_epoch.wrapping_add(1);
+            } else if pending.pages != 0 {
+                self.last_clear_returned.clear();
+                self.last_clear_return_ambiguous = false;
+                self.migration_candidates.clear();
+            }
             if let DeviceState::Activated(_, interrupt) = &self.device_state {
                 interrupt.signal_config_change();
             }
@@ -757,12 +792,20 @@ impl Balloon {
                 self.record_inflate_ownership(&pfns);
             }
             QueueKind::Deflate => {
+                let during_clear = self.config.num_pages == 0;
                 for pfn in &pfns {
                     if self.ballooned.remove(pfn) {
-                        if self.migration_credits > 0 {
+                        let was_candidate = self.migration_candidates.remove(pfn);
+                        let credit_consumed = self.migration_credits > 0;
+                        if credit_consumed {
                             self.migration_credits -= 1;
                             self.counters.migration_pages =
                                 self.counters.migration_pages.saturating_add(1);
+                        }
+                        if during_clear && (credit_consumed || was_candidate) {
+                            self.last_clear_return_ambiguous = true;
+                        } else if during_clear {
+                            self.last_clear_returned.push(*pfn);
                         }
                         self.counters.deflate_completed =
                             self.counters.deflate_completed.saturating_add(1);
@@ -782,6 +825,7 @@ impl Balloon {
             // tracked as a migration candidate and matched when a deflate releases a page.
             if self.config.num_pages > 0 && before > 0 && before >= target {
                 self.migration_credits = self.migration_credits.saturating_add(1);
+                self.migration_candidates.insert(*pfn);
             }
         }
     }
@@ -1005,6 +1049,10 @@ impl VirtioDevice for Balloon {
         self.pending_target = None;
         self.ballooned.clear();
         self.migration_credits = 0;
+        self.migration_candidates.clear();
+        self.last_clear_returned.clear();
+        self.last_clear_return_ambiguous = false;
+        self.clear_return_epoch = self.clear_return_epoch.wrapping_add(1);
         self.counters = BalloonCounters::default();
         self.refusal_error = None;
         self.operation_error = None;
@@ -1952,6 +2000,37 @@ mod tests {
         assert_eq!(status.generation, 1);
         assert_eq!(status.target_pages, 2);
         assert_eq!(status.error, None);
+    }
+
+    #[test]
+    fn test_last_clear_return_records_final_deflate_and_excludes_migration() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), (8 * MIB) as usize)]).unwrap();
+        let mut dev = new_queue_device(&mem);
+        let control = dev.control();
+        control.set_target_pages(2).unwrap();
+        dev.with_balloon(|balloon| balloon.apply_pending_target());
+        submit_ifq_pfns(&mut dev, &mem, &[0x100, 0x101]);
+        control.set_target_pages(0).unwrap();
+        dev.with_balloon(|balloon| balloon.apply_pending_target());
+        submit_dfq_pfns(&mut dev, &mem, &[0x100, 0x101]);
+        let (epoch, ambiguous, pages) = control.last_clear_return().unwrap();
+        assert_eq!(epoch, 1);
+        assert!(!ambiguous);
+        let mut sorted = pages;
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![0x100, 0x101]);
+
+        // A migration exchange before the final clear is ambiguous, not a clean return.
+        control.set_target_pages(1).unwrap();
+        dev.with_balloon(|balloon| balloon.apply_pending_target());
+        submit_ifq_pfns(&mut dev, &mem, &[0x102, 0x103]);
+        control.set_target_pages(0).unwrap();
+        dev.with_balloon(|balloon| balloon.apply_pending_target());
+        submit_dfq_pfns(&mut dev, &mem, &[0x103, 0x102]);
+        let (epoch, ambiguous, pages) = control.last_clear_return().unwrap();
+        assert_eq!(epoch, 2);
+        assert!(ambiguous);
+        assert_eq!(pages, vec![0x102]);
     }
 
     #[test]

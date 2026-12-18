@@ -33,7 +33,9 @@ use crate::vmm::device_manager::shm::ShmManager;
 use devices::display::{DisplayInfo, DisplayInfoEdid, PhysicalSize};
 use devices::legacy::IrqChip;
 #[cfg(not(feature = "tee"))]
-use devices::virtio::balloon::FreePageReportingMode;
+use devices::virtio::balloon::{
+    BalloonControl, BalloonMemoryLayout, FreePageReportingMode, GuestMemoryRange, GuestRamRegion,
+};
 #[cfg(feature = "blk")]
 use devices::virtio::block::{DiskFormat, SyncMode};
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
@@ -225,6 +227,75 @@ impl<'a> AttachContext<'a> {
                 size: r.size,
             }
         })
+    }
+
+    /// The actual guest memory layout for balloon eligibility decisions: RAM regions with
+    /// positive private-anonymous identification, SHM/device windows, and firmware/low
+    /// reservations.
+    #[cfg(not(feature = "tee"))]
+    pub fn balloon_memory_layout(&self) -> BalloonMemoryLayout {
+        use vm_memory::{Address, GuestMemoryRegion};
+
+        let mut ram_regions = Vec::new();
+        for region in self.vmm.guest_memory.iter() {
+            ram_regions.push(GuestRamRegion {
+                guest_addr: region.start_addr().raw_value(),
+                size: region.len() as u64,
+                private_anonymous: region.file_offset().is_none(),
+            });
+        }
+
+        let device_windows = self
+            .shm_manager
+            .regions()
+            .into_iter()
+            .map(|(guest_addr, size)| GuestMemoryRange {
+                guest_addr: guest_addr.raw_value(),
+                size: size as u64,
+            })
+            .collect();
+
+        let mut reserved_ranges = Vec::new();
+        #[cfg(target_arch = "x86_64")]
+        reserved_ranges.push(GuestMemoryRange {
+            guest_addr: 0,
+            size: arch::x86_64::layout::HIMEM_START,
+        });
+
+        let firmware_addr = self.vmm.arch_memory_info.firmware_addr;
+        if firmware_addr != 0 {
+            let firmware_size = self
+                .vmm
+                .guest_memory
+                .iter()
+                .find(|region| region.start_addr().raw_value() == firmware_addr)
+                .map(|region| region.len() as u64)
+                .or_else(|| {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        Some(arch::FIRMWARE_SIZE)
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        None
+                    }
+                });
+            if let Some(size) = firmware_size
+                && size > 0
+            {
+                reserved_ranges.push(GuestMemoryRange {
+                    guest_addr: firmware_addr,
+                    size,
+                });
+            }
+        }
+
+        BalloonMemoryLayout {
+            page_size: self.vmm.arch_memory_info.page_size as u64,
+            ram_regions,
+            device_windows,
+            reserved_ranges,
+        }
     }
 
     /// The index of the current device within its device manager.
@@ -1497,6 +1568,13 @@ impl BalloonDevice {
         #[cfg(not(target_os = "macos"))]
         let _ = mode;
     }
+
+    /// Cloneable Rust-only control handle for submitting absolute targets and reading
+    /// device accounting while the VM runs. Kept out of the C ABI.
+    #[cfg_attr(feature = "ffi", ffier(skip))]
+    pub fn control(&self) -> BalloonControl {
+        BalloonControl::new(self.inner.clone())
+    }
 }
 
 #[cfg_attr(feature = "ffi", ffier::export(cfg = "not(feature = \"tee\")"))]
@@ -1514,13 +1592,16 @@ impl<'a> AttachDevice<'a> for BalloonDevice {
 
     #[cfg_attr(feature = "ffi", ffier(skip))]
     fn attach(self: Box<Self>, ctx: &mut AttachContext) -> Result<(), VmmError> {
-        #[cfg(target_os = "macos")]
         {
             let mut balloon = self.inner.lock().unwrap();
-            balloon.set_guest_ram_in_blocks(ctx.guest_ram_in_blocks());
-            balloon
-                .set_map_sender(ctx.map_sender().expect("macOS requires map_sender"))
-                .map_err(|e| VmmError::Internal(format!("balloon: {e:?}")))?;
+            balloon.configure_memory_layout(ctx.balloon_memory_layout());
+            #[cfg(target_os = "macos")]
+            {
+                balloon.set_guest_ram_in_blocks(ctx.guest_ram_in_blocks());
+                balloon
+                    .set_map_sender(ctx.map_sender().expect("macOS requires map_sender"))
+                    .map_err(|e| VmmError::Internal(format!("balloon: {e:?}")))?;
+            }
         }
         ctx.subscribe_events(self.inner.clone())?;
         ctx.register("balloon", self.inner)

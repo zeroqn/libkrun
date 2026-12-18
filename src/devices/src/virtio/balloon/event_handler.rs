@@ -15,31 +15,40 @@ impl Balloon {
     }
 
     pub(crate) fn handle_ifq_event(&mut self, event: &EpollEvent) {
-        error!("balloon: unsupported inflate queue event");
-
         let event_set = event.event_set();
         if event_set != EventSet::IN {
             warn!("balloon: inflate unexpected event {event_set:?}");
             return;
         }
-
         if let Err(e) = self.queue_event(IFQ_INDEX).read() {
             error!("Failed to read balloon inflate queue event: {e:?}");
+        }
+        if self.process_ifq() {
+            self.device_state.signal_used_queue();
         }
     }
 
     pub(crate) fn handle_dfq_event(&mut self, event: &EpollEvent) {
-        error!("balloon: unsupported deflate queue event");
-
         let event_set = event.event_set();
         if event_set != EventSet::IN {
             warn!("balloon: deflate unexpected event {event_set:?}");
             return;
         }
-
         if let Err(e) = self.queue_event(DFQ_INDEX).read() {
-            error!("Failed to read balloon inflate queue event: {e:?}");
+            error!("Failed to read balloon deflate queue event: {e:?}");
         }
+        if self.process_dfq() {
+            self.device_state.signal_used_queue();
+        }
+    }
+
+    pub(crate) fn handle_control_event(&mut self) {
+        match self.control_evt.read() {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => error!("Failed to read balloon control event: {e:?}"),
+        }
+        self.apply_pending_target();
     }
 
     pub(crate) fn handle_stq_event(&mut self, event: &EpollEvent) {
@@ -135,7 +144,7 @@ impl Balloon {
                 self_subscriber.clone(),
             )
             .unwrap_or_else(|e| {
-                error!("Failed to register balloon dfq with event manager: {e:?}");
+                error!("Failed to register balloon phq with event manager: {e:?}");
             });
 
         event_manager
@@ -173,8 +182,14 @@ impl Subscriber for Balloon {
     fn process(&mut self, event: &EpollEvent, event_manager: &mut EventManager) {
         let source = event.fd();
         let activate_evt = self.activate_evt.as_raw_fd();
+        let control_evt = self.control_evt.as_raw_fd();
         #[cfg(target_os = "macos")]
         let reclaim_done = self.reclaim.done_fd();
+
+        if source == control_evt {
+            self.handle_control_event();
+            return;
+        }
 
         if self.is_activated() {
             let ifq = self.queue_event(IFQ_INDEX).as_raw_fd();
@@ -202,9 +217,9 @@ impl Subscriber for Balloon {
     }
 
     fn interest_list(&self) -> Vec<EpollEvent> {
-        vec![EpollEvent::new(
-            EventSet::IN,
-            self.activate_evt.as_raw_fd() as u64,
-        )]
+        vec![
+            EpollEvent::new(EventSet::IN, self.activate_evt.as_raw_fd() as u64),
+            EpollEvent::new(EventSet::IN, self.control_evt.as_raw_fd() as u64),
+        ]
     }
 }

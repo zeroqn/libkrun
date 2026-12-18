@@ -1,10 +1,15 @@
 use vm_memory::GuestMemoryMmap;
 
-use super::device::{FreeRange, coalesce};
+use super::device::{BALLOON_PAGE_SIZE, FreeRange, coalesce};
 
-/// Gives the pages of free page reports back to the host with madvise(MADV_DONTNEED).
+/// Gives the pages of free page reports and inflate requests back to the host with
+/// madvise(MADV_DONTNEED).
 #[derive(Default)]
-pub(super) struct FreePageReclaim;
+pub(super) struct FreePageReclaim {
+    /// Test-only fault injection: simulate a failing MADV_DONTNEED.
+    #[cfg(test)]
+    pub(super) fail_discard: bool,
+}
 
 impl FreePageReclaim {
     /// Whether another report can be taken from the queue. Reports are released right away, so
@@ -41,6 +46,43 @@ impl FreePageReclaim {
         }
         false
     }
+
+    /// Applies MADV_DONTNEED synchronously to already validated balloon pages. Returns the number
+    /// of pages whose discard failed and the first error, if any.
+    pub(super) fn discard_validated(
+        &self,
+        mem: &GuestMemoryMmap,
+        ranges: Vec<FreeRange>,
+    ) -> (u64, Option<String>) {
+        let mut failed_pages = 0u64;
+        let mut first_error = None;
+        for range in coalesce(mem, ranges) {
+            let rc = self.discard_range(&range);
+            if rc != 0 {
+                let pages = (range.len as u64) / BALLOON_PAGE_SIZE;
+                failed_pages = failed_pages.saturating_add(pages);
+                let err = std::io::Error::last_os_error();
+                warn!(
+                    "balloon: MADV_DONTNEED failed for guest_addr={:?} len={} rc={} error={:?}",
+                    range.guest_addr, range.len, rc, err
+                );
+                if first_error.is_none() {
+                    first_error = Some(format!("MADV_DONTNEED failed (rc={rc}, error={err})"));
+                }
+            }
+        }
+        (failed_pages, first_error)
+    }
+
+    fn discard_range(&self, range: &FreeRange) -> libc::c_int {
+        #[cfg(test)]
+        if self.fail_discard {
+            return -1;
+        }
+        // SAFETY: the range was validated to be a whole page inside eligible private anonymous
+        // guest RAM and the guest has given it up.
+        unsafe { libc::madvise(range.host_addr.cast(), range.len, libc::MADV_DONTNEED) }
+    }
 }
 
 #[cfg(test)]
@@ -68,7 +110,7 @@ mod tests {
                 FreeRange::new(&mem, GuestAddress((page * PAGE) as u64), pages * PAGE).unwrap()
             })
             .collect();
-        assert!(!FreePageReclaim.release(&mem, 0, ranges));
+        assert!(!FreePageReclaim::default().release(&mem, 0, ranges));
 
         let mut contents = vec![0; PAGES * PAGE];
         mem.read_slice(&mut contents, GuestAddress(0)).unwrap();

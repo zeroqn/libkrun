@@ -34,8 +34,7 @@ use devices::display::{DisplayInfo, DisplayInfoEdid, PhysicalSize};
 use devices::legacy::IrqChip;
 #[cfg(not(feature = "tee"))]
 use devices::virtio::balloon::{
-    BalloonControl, BalloonMemoryLayout, FreePageReportingMode, GuestMemoryRange, GuestRamBacking,
-    GuestRamRegion,
+    BalloonMemoryLayout, FreePageReportingMode, GuestMemoryRange, GuestRamBacking, GuestRamRegion,
 };
 #[cfg(feature = "blk")]
 use devices::virtio::block::{DiskFormat, SyncMode};
@@ -1576,9 +1575,9 @@ impl BalloonDevice {
 
     /// Cloneable Rust-only control handle for submitting absolute targets and reading
     /// device accounting while the VM runs. Kept out of the C ABI.
-    #[cfg_attr(feature = "ffi", ffier(skip))]
-    pub fn control(&self) -> BalloonControl {
-        BalloonControl::new(self.inner.clone())
+    #[cfg(not(feature = "ffi"))]
+    pub fn control(&self) -> devices::virtio::balloon::BalloonControl {
+        devices::virtio::balloon::BalloonControl::new(self.inner.clone())
     }
 }
 

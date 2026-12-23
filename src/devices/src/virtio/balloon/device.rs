@@ -3,7 +3,10 @@ use std::mem::{offset_of, size_of};
 use std::sync::{Arc, Mutex};
 
 use utils::eventfd::EventFd;
-use vm_memory::{Address, ByteValued, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
+use vm_memory::{
+    Address, ByteValued, Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap,
+    GuestMemoryRegion,
+};
 
 use super::super::{
     ActivateError, ActivateResult, BalloonError, DescriptorChain, DeviceQueue, DeviceState,
@@ -64,14 +67,23 @@ pub struct VirtioBalloonConfig {
 // Safe because it only has data and has no implicit padding.
 unsafe impl ByteValued for VirtioBalloonConfig {}
 
+/// How a guest RAM region is backed, which decides how the balloon returns its pages to the
+/// host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestRamBacking {
+    /// Private anonymous RAM. Discarding uses `MADV_DONTNEED`.
+    PrivateAnonymous,
+    /// A shared memfd created by the VMM for vhost-user or zero-copy shared memory.
+    /// Discarding uses `MADV_REMOVE` so the pages leave the shmem page cache too.
+    SharedMemfd,
+}
+
 /// A guest DMA/RAM region as resolved by the VMM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuestRamRegion {
     pub guest_addr: u64,
     pub size: u64,
-    /// Positive identification of private anonymous RAM. File-backed, shared, and unknown
-    /// mappings must set this to false.
-    pub private_anonymous: bool,
+    pub backing: GuestRamBacking,
 }
 
 /// A guest-address range excluded from balloon inflation (device window, firmware, low memory,
@@ -95,6 +107,15 @@ pub struct BalloonMemoryLayout {
 struct EligibleRange {
     start: u64,
     end: u64,
+}
+
+fn range_eligible(eligible_ranges: &[EligibleRange], guest_addr: u64, len: u64) -> bool {
+    let Some(end) = guest_addr.checked_add(len) else {
+        return false;
+    };
+    eligible_ranges
+        .iter()
+        .any(|range| guest_addr >= range.start && end <= range.end)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -204,6 +225,7 @@ pub(super) struct FreeRange {
     /// Where the VMM maps the range.
     pub(super) host_addr: *mut u8,
     pub(super) len: usize,
+    pub(super) backing: GuestRamBacking,
 }
 
 impl FreeRange {
@@ -211,10 +233,17 @@ impl FreeRange {
     /// `mem`.
     pub(super) fn new(mem: &GuestMemoryMmap, guest_addr: GuestAddress, len: usize) -> Option<Self> {
         let slice = mem.get_slice(guest_addr, len).ok()?;
+        let region = mem.find_region(guest_addr)?;
+        let backing = if region.file_offset().is_none() {
+            GuestRamBacking::PrivateAnonymous
+        } else {
+            GuestRamBacking::SharedMemfd
+        };
         Some(Self {
             guest_addr,
             host_addr: slice.ptr_guard_mut().as_ptr(),
             len,
+            backing,
         })
     }
 
@@ -230,7 +259,7 @@ pub(super) fn coalesce(mem: &GuestMemoryMmap, mut ranges: Vec<FreeRange>) -> Vec
     // address.
     ranges.sort_unstable_by_key(|range| range.guest_addr);
     ranges.dedup_by(|next, prev| {
-        if prev.guest_end() != next.guest_addr {
+        if prev.guest_end() != next.guest_addr || prev.backing != next.backing {
             return false;
         }
         // Two regions can be adjacent in guest memory without being adjacent in the VMM's.
@@ -356,21 +385,12 @@ impl Balloon {
         }
         #[cfg(not(target_os = "linux"))]
         return Err("balloon inflation is only supported on Linux".into());
-        if !layout.device_windows.is_empty() {
-            return Err("device or shared memory windows are present".into());
-        }
         if layout.ram_regions.is_empty() {
             return Err("no guest RAM regions were provided".into());
         }
 
         let mut regions = Vec::with_capacity(layout.ram_regions.len());
         for region in &layout.ram_regions {
-            if !region.private_anonymous {
-                return Err(format!(
-                    "guest RAM region 0x{:x}+0x{:x} is not private anonymous (shared, file-backed, or unknown)",
-                    region.guest_addr, region.size
-                ));
-            }
             if region.size == 0 {
                 return Err(format!(
                     "guest RAM region at 0x{:x} is empty or ambiguous",
@@ -399,7 +419,7 @@ impl Balloon {
             }
         }
 
-        let mut reserved = Vec::new();
+        let mut excluded = Vec::new();
         for range in &layout.reserved_ranges {
             if range.size == 0 {
                 continue;
@@ -414,18 +434,46 @@ impl Balloon {
                 .guest_addr
                 .checked_add(range.size)
                 .ok_or_else(|| "reserved range overflows the address space".to_string())?;
-            reserved.push(EligibleRange {
+            excluded.push(EligibleRange {
                 start: range.guest_addr,
                 end,
             });
         }
-        reserved.sort_by_key(|range| range.start);
+        for range in &layout.device_windows {
+            if range.size == 0 {
+                continue;
+            }
+            if range.guest_addr % BALLOON_PAGE_SIZE != 0 || range.size % BALLOON_PAGE_SIZE != 0 {
+                return Err(format!(
+                    "device window 0x{:x}+0x{:x} is not 4096-byte aligned",
+                    range.guest_addr, range.size
+                ));
+            }
+            let end = range
+                .guest_addr
+                .checked_add(range.size)
+                .ok_or_else(|| "device window overflows the address space".to_string())?;
+            if !regions
+                .iter()
+                .any(|region| range.guest_addr >= region.start && end <= region.end)
+            {
+                return Err(format!(
+                    "device window 0x{:x}+0x{:x} is not inside guest RAM",
+                    range.guest_addr, range.size
+                ));
+            }
+            excluded.push(EligibleRange {
+                start: range.guest_addr,
+                end,
+            });
+        }
+        excluded.sort_by_key(|range| range.start);
 
         let mut eligible_ranges = Vec::new();
         let mut total = 0u64;
         for region in &regions {
             let mut cursor = region.start;
-            for res in &reserved {
+            for res in &excluded {
                 if res.end <= cursor || res.start >= region.end {
                     continue;
                 }
@@ -454,7 +502,7 @@ impl Balloon {
             }
         }
         if total == 0 {
-            return Err("no eligible private anonymous RAM remains".into());
+            return Err("no eligible guest RAM remains".into());
         }
 
         self.eligible_ranges = eligible_ranges;
@@ -645,6 +693,19 @@ impl Balloon {
                     );
                     continue;
                 };
+                // When a layout was accepted, keep reports inside its eligible ranges so
+                // device windows and reservations are never discarded. A refused layout keeps
+                // the previous guest-memory-only reporting path.
+                #[cfg(target_os = "linux")]
+                if !self.eligible_ranges.is_empty()
+                    && !range_eligible(&self.eligible_ranges, desc.addr.0, u64::from(desc.len))
+                {
+                    warn!(
+                        "balloon: ignoring free page report outside eligible guest RAM: guest_addr={:?} len={}",
+                        desc.addr, desc.len
+                    );
+                    continue;
+                }
                 debug!(
                     "balloon: should release guest_addr={:?} host_addr={:p} len={}",
                     range.guest_addr, range.host_addr, range.len
@@ -892,16 +953,12 @@ impl Balloon {
                 let addr = u64::from(pfn)
                     .checked_mul(BALLOON_PAGE_SIZE)
                     .ok_or_else(|| format!("PFN {pfn} address overflows"))?;
-                let end = addr
-                    .checked_add(BALLOON_PAGE_SIZE)
-                    .ok_or_else(|| format!("PFN {pfn} page end overflows"))?;
-                if !self
-                    .eligible_ranges
-                    .iter()
-                    .any(|range| addr >= range.start && end <= range.end)
-                {
+                if addr.checked_add(BALLOON_PAGE_SIZE).is_none() {
+                    return Err(format!("PFN {pfn} page end overflows"));
+                }
+                if !range_eligible(&self.eligible_ranges, addr, BALLOON_PAGE_SIZE) {
                     return Err(format!(
-                        "PFN {pfn} at guest address 0x{addr:x} is outside eligible private anonymous RAM"
+                        "PFN {pfn} at guest address 0x{addr:x} is outside eligible guest RAM"
                     ));
                 }
                 if FreeRange::new(mem, GuestAddress(addr), BALLOON_PAGE_SIZE as usize).is_none() {
@@ -1067,9 +1124,9 @@ mod tests {
 
     use polly::event_manager::EventManager;
     use utils::eventfd::{EFD_NONBLOCK, EventFd};
-    use vm_memory::{Address, GuestAddress, GuestMemoryRegion};
+    use vm_memory::GuestAddress;
 
-    use super::super::test_util::{QueueDevice, TestDevice, UsedQueueSignal};
+    use super::super::test_util::{QueueDevice, TestDevice, UsedQueueSignal, layout_all};
     use super::*;
     use crate::virtio::device::{InterruptHandler, InterruptType};
     use crate::virtio::queue::tests::VirtQueue;
@@ -1125,22 +1182,6 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while manager.run_with_timeout(100).unwrap() == 0 {
             assert!(Instant::now() < deadline, "balloon event was not processed");
-        }
-    }
-
-    fn layout_all(mem: &GuestMemoryMmap) -> BalloonMemoryLayout {
-        BalloonMemoryLayout {
-            page_size: 4096,
-            ram_regions: mem
-                .iter()
-                .map(|region| GuestRamRegion {
-                    guest_addr: region.start_addr().raw_value(),
-                    size: region.len() as u64,
-                    private_anonymous: true,
-                })
-                .collect(),
-            device_windows: Vec::new(),
-            reserved_ranges: Vec::new(),
         }
     }
 
@@ -1334,7 +1375,7 @@ mod tests {
                 ram_regions: vec![GuestRamRegion {
                     guest_addr: 0,
                     size: 4 * MIB,
-                    private_anonymous: true,
+                    backing: GuestRamBacking::PrivateAnonymous,
                 }],
                 device_windows: Vec::new(),
                 reserved_ranges: vec![GuestMemoryRange {
@@ -1464,11 +1505,15 @@ mod tests {
                     ram_regions: vec![GuestRamRegion {
                         guest_addr: 0,
                         size: MIB,
-                        private_anonymous: false,
+                        backing: GuestRamBacking::PrivateAnonymous,
+                    }],
+                    device_windows: vec![GuestMemoryRange {
+                        guest_addr: 2 * MIB,
+                        size: PAGE,
                     }],
                     ..Default::default()
                 },
-                "not private anonymous",
+                "not inside guest RAM",
             ),
             (
                 BalloonMemoryLayout {
@@ -1476,15 +1521,15 @@ mod tests {
                     ram_regions: vec![GuestRamRegion {
                         guest_addr: 0,
                         size: 2 * MIB,
-                        private_anonymous: true,
+                        backing: GuestRamBacking::PrivateAnonymous,
                     }],
                     device_windows: vec![GuestMemoryRange {
                         guest_addr: MIB,
-                        size: PAGE,
+                        size: PAGE + 1,
                     }],
                     ..Default::default()
                 },
-                "device or shared memory windows",
+                "not 4096-byte aligned",
             ),
             (
                 BalloonMemoryLayout {
@@ -1493,12 +1538,12 @@ mod tests {
                         GuestRamRegion {
                             guest_addr: 0,
                             size: 2 * MIB,
-                            private_anonymous: true,
+                            backing: GuestRamBacking::PrivateAnonymous,
                         },
                         GuestRamRegion {
                             guest_addr: MIB,
                             size: MIB,
-                            private_anonymous: true,
+                            backing: GuestRamBacking::PrivateAnonymous,
                         },
                     ],
                     ..Default::default()
@@ -1511,7 +1556,7 @@ mod tests {
                     ram_regions: vec![GuestRamRegion {
                         guest_addr: 0,
                         size: MIB,
-                        private_anonymous: true,
+                        backing: GuestRamBacking::PrivateAnonymous,
                     }],
                     reserved_ranges: vec![GuestMemoryRange {
                         guest_addr: 0,
@@ -1527,7 +1572,7 @@ mod tests {
                     ram_regions: vec![GuestRamRegion {
                         guest_addr: u64::MAX & !(PAGE - 1),
                         size: 2 * PAGE,
-                        private_anonymous: true,
+                        backing: GuestRamBacking::PrivateAnonymous,
                     }],
                     ..Default::default()
                 },
@@ -1539,7 +1584,7 @@ mod tests {
                     ram_regions: vec![GuestRamRegion {
                         guest_addr: 0,
                         size: MIB,
-                        private_anonymous: true,
+                        backing: GuestRamBacking::PrivateAnonymous,
                     }],
                     ..Default::default()
                 },
@@ -1559,9 +1604,14 @@ mod tests {
             control.set_target_pages(0).unwrap();
         }
 
-        // Reporting still works when eligibility was never established.
+        // Reporting still completes when the layout is ineligible.
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), (16 * MIB) as usize)]).unwrap();
         let mut dev = TestDevice::new(&mem);
+        dev.balloon.configure_memory_layout(BalloonMemoryLayout {
+            page_size: 65536,
+            ram_regions: layout_all(&mem).ram_regions,
+            ..Default::default()
+        });
         dev.report(&[(4 * MIB, 0x1000)]);
         dev.notify();
         assert_eq!(dev.used(), 1);
@@ -1902,7 +1952,7 @@ mod tests {
                 ram_regions: vec![GuestRamRegion {
                     guest_addr: 0,
                     size: 8 * MIB,
-                    private_anonymous: true,
+                    backing: GuestRamBacking::PrivateAnonymous,
                 }],
                 device_windows: Vec::new(),
                 reserved_ranges: vec![GuestMemoryRange {
@@ -1926,6 +1976,62 @@ mod tests {
         assert_eq!(dev.used_ifq(), 2);
         assert!(page_contents(&mem, 0x201).iter().all(|&b| b == 0));
         assert_eq!(dev.control().status().unwrap().inflate_completed, 1);
+    }
+
+    #[test]
+    fn test_device_window_excludes_pages_from_inflation_and_reporting() {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), (8 * MIB) as usize)]).unwrap();
+        let layout = BalloonMemoryLayout {
+            page_size: 4096,
+            ram_regions: vec![GuestRamRegion {
+                guest_addr: 0,
+                size: 8 * MIB,
+                backing: GuestRamBacking::PrivateAnonymous,
+            }],
+            device_windows: vec![GuestMemoryRange {
+                guest_addr: 2 * MIB,
+                size: MIB,
+            }],
+            reserved_ranges: Vec::new(),
+        };
+        let mut dev = QueueDevice::new(
+            &mem,
+            GuestAddress(TEST_IFQ_ADDR),
+            GuestAddress(TEST_DFQ_ADDR),
+        );
+        dev.with_balloon(|balloon| {
+            balloon.configure_memory_layout(layout.clone());
+            ack_inflation_features(balloon);
+        });
+        let control = dev.control();
+        let status = control.status().unwrap();
+        assert!(status.eligible);
+        assert_eq!(status.eligible_bytes, 7 * MIB);
+
+        write_pattern(&mem, 0x200, 0xdd);
+        write_pattern(&mem, 0x300, 0xee);
+        submit_ifq_pfns(&mut dev, &mem, &[0x200]);
+        assert_eq!(dev.used_ifq(), 1);
+        assert!(page_contents(&mem, 0x200).iter().all(|&b| b == 0xdd));
+        let status = control.status().unwrap();
+        assert_eq!(status.inflate_completed, 0);
+        assert_eq!(status.protocol_errors, 1);
+
+        submit_ifq_pfns(&mut dev, &mem, &[0x300]);
+        assert_eq!(dev.used_ifq(), 2);
+        assert!(page_contents(&mem, 0x300).iter().all(|&b| b == 0));
+        assert_eq!(control.status().unwrap().inflate_completed, 1);
+
+        write_pattern(&mem, 0x200, 0xdd);
+        write_pattern(&mem, 0x400, 0xaa);
+        let mut balloon = Balloon::new().unwrap();
+        balloon.configure_memory_layout(layout);
+        let mut report_dev = TestDevice::with_balloon(&mem, balloon);
+        report_dev.report(&[(2 * MIB, PAGE as u32), (4 * MIB, PAGE as u32)]);
+        report_dev.notify();
+        assert_eq!(report_dev.used(), 1);
+        assert!(page_contents(&mem, 0x200).iter().all(|&b| b == 0xdd));
+        assert!(page_contents(&mem, 0x400).iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -2078,7 +2184,7 @@ mod tests {
                 ram_regions: vec![GuestRamRegion {
                     guest_addr: 0,
                     size: MIB,
-                    private_anonymous: true,
+                    backing: GuestRamBacking::PrivateAnonymous,
                 }],
                 ..Default::default()
             });

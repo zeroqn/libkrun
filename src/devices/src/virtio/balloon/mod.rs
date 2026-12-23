@@ -19,7 +19,7 @@ use self::windows::FreePageReclaim;
 pub use self::defs::uapi::VIRTIO_ID_BALLOON as TYPE_BALLOON;
 pub use self::device::{
     Balloon, BalloonControl, BalloonCounters, BalloonMemoryLayout, BalloonStatus, GuestMemoryRange,
-    GuestRamRegion,
+    GuestRamBacking, GuestRamRegion,
 };
 
 mod defs {

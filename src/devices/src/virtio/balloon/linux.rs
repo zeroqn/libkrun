@@ -1,12 +1,12 @@
 use vm_memory::GuestMemoryMmap;
 
-use super::device::{BALLOON_PAGE_SIZE, FreeRange, coalesce};
+use super::device::{BALLOON_PAGE_SIZE, FreeRange, GuestRamBacking, coalesce};
 
 /// Gives the pages of free page reports and inflate requests back to the host with
-/// madvise(MADV_DONTNEED).
+/// madvise(MADV_DONTNEED) for private anonymous RAM and madvise(MADV_REMOVE) for shared memfd RAM.
 #[derive(Default)]
 pub(super) struct FreePageReclaim {
-    /// Test-only fault injection: simulate a failing MADV_DONTNEED.
+    /// Test-only fault injection: simulate a failing madvise.
     #[cfg(test)]
     pub(super) fail_discard: bool,
 }
@@ -23,17 +23,18 @@ impl FreePageReclaim {
     pub(super) fn release(
         &mut self,
         mem: &GuestMemoryMmap,
-        head: u16,
+        _head: u16,
         ranges: Vec<FreeRange>,
     ) -> bool {
-        self.release_with(mem, head, ranges, |range| {
-            // SAFETY: the range is guest memory, whose contents the guest has given up.
-            unsafe { libc::madvise(range.host_addr.cast(), range.len, libc::MADV_DONTNEED) };
-        })
+        for range in coalesce(mem, ranges) {
+            self.discard_range(&range);
+        }
+        false
     }
 
     /// Like [`FreePageReclaim::release`], with `discard` giving back each run of adjacent ranges.
     /// The tests use it to count the calls.
+    #[cfg(test)]
     pub(super) fn release_with(
         &mut self,
         mem: &GuestMemoryMmap,
@@ -47,8 +48,8 @@ impl FreePageReclaim {
         false
     }
 
-    /// Applies MADV_DONTNEED synchronously to already validated balloon pages. Returns the number
-    /// of pages whose discard failed and the first error, if any.
+    /// Discards already validated balloon pages synchronously. Returns the number of pages whose
+    /// discard failed and the first error, if any.
     pub(super) fn discard_validated(
         &self,
         mem: &GuestMemoryMmap,
@@ -62,12 +63,13 @@ impl FreePageReclaim {
                 let pages = (range.len as u64) / BALLOON_PAGE_SIZE;
                 failed_pages = failed_pages.saturating_add(pages);
                 let err = std::io::Error::last_os_error();
+                let advice = advice_name(range.backing);
                 warn!(
-                    "balloon: MADV_DONTNEED failed for guest_addr={:?} len={} rc={} error={:?}",
+                    "balloon: {advice} failed for guest_addr={:?} len={} rc={} error={:?}",
                     range.guest_addr, range.len, rc, err
                 );
                 if first_error.is_none() {
-                    first_error = Some(format!("MADV_DONTNEED failed (rc={rc}, error={err})"));
+                    first_error = Some(format!("{advice} failed (rc={rc}, error={err})"));
                 }
             }
         }
@@ -79,15 +81,29 @@ impl FreePageReclaim {
         if self.fail_discard {
             return -1;
         }
-        // SAFETY: the range was validated to be a whole page inside eligible private anonymous
-        // guest RAM and the guest has given it up.
-        unsafe { libc::madvise(range.host_addr.cast(), range.len, libc::MADV_DONTNEED) }
+        // SAFETY: the range was validated to be a whole page inside eligible guest RAM and the
+        // guest has given it up.
+        unsafe { libc::madvise(range.host_addr.cast(), range.len, advice(range.backing)) }
+    }
+}
+
+fn advice(backing: GuestRamBacking) -> libc::c_int {
+    match backing {
+        GuestRamBacking::PrivateAnonymous => libc::MADV_DONTNEED,
+        GuestRamBacking::SharedMemfd => libc::MADV_REMOVE,
+    }
+}
+
+fn advice_name(backing: GuestRamBacking) -> &'static str {
+    match backing {
+        GuestRamBacking::PrivateAnonymous => "MADV_DONTNEED",
+        GuestRamBacking::SharedMemfd => "MADV_REMOVE",
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use vm_memory::{Bytes, GuestAddress};
+    use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend};
 
     use super::super::test_util::TestDevice;
     use super::*;
@@ -172,5 +188,95 @@ mod tests {
                 assert!(contents.iter().all(|&b| b == expected), "page at {addr:#x}");
             }
         }
+    }
+
+    fn memfd_memory(size: usize) -> GuestMemoryMmap {
+        use std::fs::File;
+        use std::os::fd::FromRawFd;
+
+        let fd = unsafe {
+            libc::memfd_create(
+                c"cang-balloon-test".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            )
+        };
+        assert!(
+            fd >= 0,
+            "memfd_create failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let file = unsafe { File::from_raw_fd(fd) };
+        file.set_len(size as u64).unwrap();
+        // Match the sealed memfd the zero-copy shared-memory path creates.
+        let sealed = unsafe {
+            libc::fcntl(
+                fd,
+                libc::F_ADD_SEALS,
+                libc::F_SEAL_GROW | libc::F_SEAL_SHRINK,
+            )
+        };
+        assert_eq!(
+            sealed,
+            0,
+            "fcntl F_ADD_SEALS failed: {}",
+            std::io::Error::last_os_error()
+        );
+        GuestMemoryMmap::from_ranges_with_files(&[(
+            GuestAddress(0),
+            size,
+            Some(vm_memory::FileOffset::new(file, 0)),
+        )])
+        .unwrap()
+    }
+
+    fn resident_pages(addr: *mut u8, len: usize) -> usize {
+        let host_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
+        let mut vec = vec![0u8; len.div_ceil(host_page)];
+        let rc = unsafe { libc::mincore(addr.cast(), len, vec.as_mut_ptr()) };
+        assert_eq!(rc, 0, "mincore failed: {}", std::io::Error::last_os_error());
+        vec.iter().filter(|&&page| page & 1 != 0).count()
+    }
+
+    #[test]
+    fn test_shared_memfd_discard_removes_shmem_pages() {
+        let size = 4 * PAGE;
+        let mem = memfd_memory(size);
+        let host = mem.get_host_address(GuestAddress(0)).unwrap();
+        mem.write_slice(&vec![0xaa; size], GuestAddress(0)).unwrap();
+        assert!(resident_pages(host, size) > 0);
+
+        let range = FreeRange::new(&mem, GuestAddress(0), size).unwrap();
+        assert_eq!(range.backing, GuestRamBacking::SharedMemfd);
+        let (failed, error) = FreePageReclaim::default().discard_validated(&mem, vec![range]);
+        assert_eq!(failed, 0);
+        assert_eq!(error, None);
+        assert_eq!(resident_pages(host, size), 0);
+
+        let mut contents = vec![0u8; size];
+        mem.read_slice(&mut contents, GuestAddress(0)).unwrap();
+        assert!(contents.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_process_frq_discards_shared_memfd_pages() {
+        let size = 8 * PAGE;
+        let mem = memfd_memory(size);
+        let start = PAGE;
+        let len = size - PAGE;
+        let host = mem.get_host_address(GuestAddress(start as u64)).unwrap();
+        mem.write_slice(&vec![0xff; len], GuestAddress(start as u64))
+            .unwrap();
+        assert!(resident_pages(host, len) > 0);
+
+        let mut dev = TestDevice::new(&mem);
+        dev.report(&[(start as u64, len as u32)]);
+        dev.notify();
+        assert_eq!(dev.used(), 1);
+        assert_eq!(resident_pages(host, len), 0);
+
+        let mut contents = vec![0u8; len];
+        mem.read_slice(&mut contents, GuestAddress(start as u64))
+            .unwrap();
+        assert!(contents.iter().all(|&b| b == 0));
     }
 }

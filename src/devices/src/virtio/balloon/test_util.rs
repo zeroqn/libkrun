@@ -5,10 +5,13 @@ use std::sync::{Arc, Mutex};
 
 use utils::epoll::{EpollEvent, EventSet};
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
-use vm_memory::{GuestAddress, GuestMemoryMmap};
+use vm_memory::{Address, GuestAddress, GuestMemoryBackend, GuestMemoryMmap, GuestMemoryRegion};
 
 use super::defs::NUM_QUEUES;
-use super::device::{Balloon, BalloonControl, DFQ_INDEX, FRQ_INDEX, IFQ_INDEX};
+use super::device::{
+    Balloon, BalloonControl, BalloonMemoryLayout, DFQ_INDEX, FRQ_INDEX, GuestRamBacking,
+    GuestRamRegion, IFQ_INDEX,
+};
 use crate::virtio::device::{InterruptHandler, InterruptType};
 use crate::virtio::queue::tests::VirtQueue;
 use crate::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
@@ -49,10 +52,33 @@ pub(super) struct TestDevice<'a> {
     used_queue_signal: Arc<UsedQueueSignal>,
 }
 
+pub(super) fn layout_all(mem: &GuestMemoryMmap) -> BalloonMemoryLayout {
+    BalloonMemoryLayout {
+        page_size: 4096,
+        ram_regions: mem
+            .iter()
+            .map(|region| GuestRamRegion {
+                guest_addr: region.start_addr().raw_value(),
+                size: region.len(),
+                backing: if region.file_offset().is_none() {
+                    GuestRamBacking::PrivateAnonymous
+                } else {
+                    GuestRamBacking::SharedMemfd
+                },
+            })
+            .collect(),
+        device_windows: Vec::new(),
+        reserved_ranges: Vec::new(),
+    }
+}
+
 impl<'a> TestDevice<'a> {
     /// Attaches and activates a balloon whose free page reporting queue is at the start of `mem`.
     pub(super) fn new(mem: &'a GuestMemoryMmap) -> Self {
-        Self::with_balloon(mem, Balloon::new().unwrap())
+        let mut balloon = Balloon::new().unwrap();
+        #[cfg(target_os = "linux")]
+        balloon.configure_memory_layout(layout_all(mem));
+        Self::with_balloon(mem, balloon)
     }
 
     pub(super) fn with_balloon(mem: &'a GuestMemoryMmap, mut balloon: Balloon) -> Self {

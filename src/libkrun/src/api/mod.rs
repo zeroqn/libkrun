@@ -61,7 +61,7 @@ pub use device_builders::{GpuDevice, VirglRendererFlags};
 #[cfg(not(feature = "tee"))]
 pub use devices::virtio::balloon::{
     BalloonControl, BalloonCounters, BalloonMemoryLayout, BalloonStatus, FreePageReportingMode,
-    GuestMemoryRange, GuestRamRegion,
+    GuestMemoryRange, GuestRamBacking, GuestRamRegion,
 };
 #[cfg(feature = "blk")]
 pub use devices::virtio::block::{DiskFormat, SyncMode};

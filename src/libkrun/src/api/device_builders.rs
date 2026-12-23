@@ -34,7 +34,8 @@ use devices::display::{DisplayInfo, DisplayInfoEdid, PhysicalSize};
 use devices::legacy::IrqChip;
 #[cfg(not(feature = "tee"))]
 use devices::virtio::balloon::{
-    BalloonControl, BalloonMemoryLayout, FreePageReportingMode, GuestMemoryRange, GuestRamRegion,
+    BalloonControl, BalloonMemoryLayout, FreePageReportingMode, GuestMemoryRange, GuestRamBacking,
+    GuestRamRegion,
 };
 #[cfg(feature = "blk")]
 use devices::virtio::block::{DiskFormat, SyncMode};
@@ -241,7 +242,11 @@ impl<'a> AttachContext<'a> {
             ram_regions.push(GuestRamRegion {
                 guest_addr: region.start_addr().raw_value(),
                 size: region.len() as u64,
-                private_anonymous: region.file_offset().is_none(),
+                backing: if region.file_offset().is_none() {
+                    GuestRamBacking::PrivateAnonymous
+                } else {
+                    GuestRamBacking::SharedMemfd
+                },
             });
         }
 

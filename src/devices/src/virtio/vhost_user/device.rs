@@ -10,13 +10,17 @@ use std::io::{self, ErrorKind, IoSlice, IoSliceMut, Read, Result as IoResult, Wr
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use krun_display::{
     DisplayBackend, DisplayBackendBasicFramebuffer, DisplayBackendInstance, DmabufExport,
     ResourceFormat,
 };
-use log::{debug, error, warn};
+use log::{debug, error, info, warn};
 use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg};
 use polly::event_manager::{EventManager, Subscriber};
 use utils::epoll::{EpollEvent, EventSet};
@@ -49,6 +53,30 @@ const VHOST_USER_F_PROTOCOL_FEATURES: u64 = 1 << 30;
 
 pub const VIRTIO_ID_GPU: u32 = 16;
 pub const VIRTIO_ID_MEDIA: u32 = 48;
+
+/// Retry cadence and maximum wait for a replacement vhost-user backend socket.
+const RECONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+const RECONNECT_WINDOW: Duration = Duration::from_secs(120);
+/// Bound vhost-user I/O on a reconnected socket so the VMM event thread never
+/// hangs indefinitely on a backend that accepts and then stops answering.
+const RECONNECT_IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+struct ReconnectShared {
+    socket_path: PathBuf,
+    reconnect_evt: Arc<EventFd>,
+    pending_stream: Mutex<Option<UnixStream>>,
+    cancelled: AtomicBool,
+    running: AtomicBool,
+}
+
+struct ActivatedVringInfo {
+    size: u16,
+    max_size: u16,
+    desc_gpa: u64,
+    avail_gpa: u64,
+    used_gpa: u64,
+    kick_event: Arc<EventFd>,
+}
 
 struct BorrowedFd(RawFd);
 impl AsRawFd for BorrowedFd {
@@ -221,6 +249,14 @@ pub struct VhostUserDevice {
     /// Vhost-user frontend connection
     frontend: Arc<Mutex<Frontend>>,
 
+    socket_path: PathBuf,
+    requested_num_queues: u16,
+    reconnect_enabled: bool,
+    reconnect_shared: Arc<ReconnectShared>,
+    frontend_socket_fd: RawFd,
+    connected: bool,
+    activated_queues: Vec<ActivatedVringInfo>,
+
     /// Device type (e.g., VIRTIO_ID_RNG = 4)
     device_type: u32,
 
@@ -288,6 +324,68 @@ impl<T> std::ops::DerefMut for EpollThreadLocal<T> {
     }
 }
 
+fn negotiate_frontend(
+    stream: UnixStream,
+    num_queues: u16,
+    queue_sizes: &[u16],
+) -> IoResult<(
+    Frontend,
+    u64,
+    bool,
+    VhostUserProtocolFeatures,
+    Vec<QueueConfig>,
+)> {
+    let mut frontend = Frontend::from_stream(stream, num_queues as u64);
+    let avail_features = frontend.get_features().map_err(io::Error::other)?;
+    let has_protocol_features = avail_features & VHOST_USER_F_PROTOCOL_FEATURES != 0;
+    let avail_features = avail_features & !VHOST_USER_F_PROTOCOL_FEATURES;
+    let mut negotiated_protocol_features = VhostUserProtocolFeatures::empty();
+    if has_protocol_features {
+        let protocol_features = frontend.get_protocol_features().map_err(io::Error::other)?;
+        if protocol_features.contains(VhostUserProtocolFeatures::CONFIG) {
+            negotiated_protocol_features |= VhostUserProtocolFeatures::CONFIG;
+        }
+        if protocol_features.contains(VhostUserProtocolFeatures::MQ) {
+            negotiated_protocol_features |= VhostUserProtocolFeatures::MQ;
+        }
+        if protocol_features.contains(VhostUserProtocolFeatures::BACKEND_REQ) {
+            negotiated_protocol_features |= VhostUserProtocolFeatures::BACKEND_REQ;
+        }
+        if protocol_features.contains(VhostUserProtocolFeatures::SHMEM) {
+            negotiated_protocol_features |= VhostUserProtocolFeatures::SHMEM;
+        }
+        if protocol_features.contains(VhostUserProtocolFeatures::BACKEND_SEND_FD) {
+            negotiated_protocol_features |= VhostUserProtocolFeatures::BACKEND_SEND_FD;
+        }
+        frontend
+            .set_protocol_features(negotiated_protocol_features)
+            .map_err(io::Error::other)?;
+    }
+    let actual_num_queues = if num_queues == 0 {
+        if has_protocol_features {
+            frontend.get_queue_num().map_err(io::Error::other)? as usize
+        } else {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "Backend doesn't support protocol features, must specify queue count",
+            ));
+        }
+    } else {
+        num_queues as usize
+    };
+    let default_size = queue_sizes.last().copied().unwrap_or(256);
+    let queue_configs: Vec<QueueConfig> = (0..actual_num_queues)
+        .map(|i| QueueConfig::new(queue_sizes.get(i).copied().unwrap_or(default_size)))
+        .collect();
+    Ok((
+        frontend,
+        avail_features,
+        has_protocol_features,
+        negotiated_protocol_features,
+        queue_configs,
+    ))
+}
+
 impl VhostUserDevice {
     /// Create a new vhost-user device by connecting to a socket.
     ///
@@ -316,86 +414,37 @@ impl VhostUserDevice {
             socket_path.as_ref().display()
         );
 
-        // Connect to the vhost-user backend
-        let stream = UnixStream::connect(socket_path)?;
-        // NOTE: `num_queues` could be 0 here, but this is actually fine
-        // because if `VhostUserProtocolFeatures::MQ` is supported the negotiated
-        // value will be used automatically by Frontend
-        let mut frontend = Frontend::from_stream(stream, num_queues as u64);
-
-        // Get available features from backend
-        let avail_features = frontend.get_features().map_err(io::Error::other)?;
-
-        debug!("{}: backend features: 0x{:x}", device_name, avail_features);
-
-        // Strip the vhost specific bit to leave only standard virtio features
-        let has_protocol_features = avail_features & VHOST_USER_F_PROTOCOL_FEATURES != 0;
-        let avail_features = avail_features & !VHOST_USER_F_PROTOCOL_FEATURES;
-
-        let mut negotiated_protocol_features = VhostUserProtocolFeatures::empty();
-
-        if has_protocol_features {
-            let protocol_features = frontend.get_protocol_features().map_err(io::Error::other)?;
-
-            if protocol_features.contains(VhostUserProtocolFeatures::CONFIG) {
-                negotiated_protocol_features |= VhostUserProtocolFeatures::CONFIG;
-            }
-            if protocol_features.contains(VhostUserProtocolFeatures::MQ) {
-                negotiated_protocol_features |= VhostUserProtocolFeatures::MQ;
-            }
-            if protocol_features.contains(VhostUserProtocolFeatures::BACKEND_REQ) {
-                negotiated_protocol_features |= VhostUserProtocolFeatures::BACKEND_REQ;
-            }
-            if protocol_features.contains(VhostUserProtocolFeatures::SHMEM) {
-                negotiated_protocol_features |= VhostUserProtocolFeatures::SHMEM;
-            }
-            if protocol_features.contains(VhostUserProtocolFeatures::BACKEND_SEND_FD) {
-                negotiated_protocol_features |= VhostUserProtocolFeatures::BACKEND_SEND_FD;
-            }
-
-            frontend
-                .set_protocol_features(negotiated_protocol_features)
-                .map_err(io::Error::other)?;
-        }
-
-        // Determine actual queue count - may require protocol feature negotiation
-        let actual_num_queues = if num_queues == 0 {
-            if has_protocol_features {
-                let backend_queue_num = frontend.get_queue_num().map_err(io::Error::other)?;
-
-                debug!(
-                    "{}: backend reports {} queues available",
-                    device_name, backend_queue_num
-                );
-
-                backend_queue_num as usize
-            } else {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "Backend doesn't support protocol features, must specify queue count",
-                ));
-            }
-        } else {
-            num_queues as usize
-        };
-
-        let default_size = queue_sizes.last().copied().unwrap_or(256);
-        let queue_configs: Vec<_> = (0..actual_num_queues)
-            .map(|i| {
-                let size = queue_sizes.get(i).copied().unwrap_or(default_size);
-                QueueConfig::new(size)
-            })
-            .collect();
-
+        let stream = UnixStream::connect(&socket_path)?;
+        let (
+            frontend,
+            avail_features,
+            has_protocol_features,
+            negotiated_protocol_features,
+            queue_configs,
+        ) = negotiate_frontend(stream, num_queues, queue_sizes)?;
         let gpu_display_info = if device_type == VIRTIO_ID_GPU {
-            // Allow headless mode: no default display if None provided
             gpu_display
         } else {
             None
         };
+        let socket_fd = frontend.as_raw_fd();
+        let socket_path_buf = socket_path.as_ref().to_path_buf();
 
         Ok(Self {
             frontend: Arc::new(Mutex::new(frontend)),
+            socket_path: socket_path_buf.clone(),
+            requested_num_queues: num_queues,
+            reconnect_enabled: false,
+            reconnect_shared: Arc::new(ReconnectShared {
+                socket_path: socket_path_buf,
+                reconnect_evt: Arc::new(EventFd::new(EFD_NONBLOCK)?),
+                pending_stream: Mutex::new(None),
+                cancelled: AtomicBool::new(false),
+                running: AtomicBool::new(false),
+            }),
+            frontend_socket_fd: socket_fd,
+            connected: true,
+            activated_queues: Vec::new(),
             device_type,
             device_name,
             queue_configs,
@@ -417,6 +466,14 @@ impl VhostUserDevice {
             },
             display_instance: None,
         })
+    }
+
+    /// Enable reconnecting to `socket_path` if the vhost-user socket closes.
+    ///
+    /// Off by default; intended for a device whose external backend can be
+    /// restarted independently while the guest keeps running.
+    pub fn set_reconnect_enabled(&mut self, enabled: bool) {
+        self.reconnect_enabled = enabled;
     }
 
     pub fn set_shm_region(&mut self, region: VirtioShmRegion) {
@@ -517,99 +574,30 @@ impl VhostUserDevice {
             .map_err(io::Error::other)?;
 
         let vring_call_event = EventFd::new(EFD_NONBLOCK)?;
-
-        for (queue_index, device_queue) in queues.iter().enumerate() {
-            let queue = &device_queue.queue;
-
-            frontend
-                .set_vring_num(queue_index, queue.actual_size())
-                .map_err(io::Error::other)?;
-
-            // Set vring base
-            frontend
-                .set_vring_base(queue_index, 0)
-                .map_err(io::Error::other)?;
-
-            // Vring addresses in queue are GPAs, but vhost-user protocol expects VMM VAs
-            let desc_table_gpa = queue.desc_table.0;
-            let avail_ring_gpa = queue.avail_ring.0;
-            let used_ring_gpa = queue.used_ring.0;
-
-            let desc_table_vmm =
-                mem.get_host_address(Address::new(desc_table_gpa))
-                    .map_err(|_| {
-                        io::Error::new(
-                            ErrorKind::InvalidInput,
-                            format!("GPA 0x{:x} not found in any memory region", desc_table_gpa),
-                        )
-                    })? as u64;
-            let avail_ring_vmm =
-                mem.get_host_address(Address::new(avail_ring_gpa))
-                    .map_err(|_| {
-                        io::Error::new(
-                            ErrorKind::InvalidInput,
-                            format!("GPA 0x{:x} not found in any memory region", avail_ring_gpa),
-                        )
-                    })? as u64;
-            let used_ring_vmm = mem
-                .get_host_address(Address::new(used_ring_gpa))
-                .map_err(|_| {
-                    io::Error::new(
-                        ErrorKind::InvalidInput,
-                        format!("GPA 0x{:x} not found in any memory region", used_ring_gpa),
-                    )
-                })? as u64;
-
-            let vring_config = VringConfigData {
-                flags: 0,
-                queue_max_size: queue.get_max_size(),
-                queue_size: queue.actual_size(),
-                desc_table_addr: desc_table_vmm,
-                used_ring_addr: used_ring_vmm,
-                avail_ring_addr: avail_ring_vmm,
-                log_addr: None,
-            };
-
-            frontend
-                .set_vring_addr(queue_index, &vring_config)
-                .map_err(|e| {
-                    error!("{}: set_vring_addr failed: {:?}", self.device_name, e);
-                    io::Error::other(e)
-                })?;
-
-            // Create vhost-compatible EventFd from the raw fd
-            // (bridges krun_utils::EventFd with vmm_sys_util::EventFd type mismatch)
-            let kick_fd = unsafe { VhostEventFd::from_raw_fd(device_queue.event.as_raw_fd()) };
-            frontend
-                .set_vring_kick(queue_index, &kick_fd)
-                .map_err(|e| {
-                    error!("{}: set_vring_kick failed: {:?}", self.device_name, e);
-                    io::Error::other(e)
-                })?;
-            mem::forget(kick_fd); // Don't close the fd twice
-
-            let call_fd = unsafe { VhostEventFd::from_raw_fd(vring_call_event.as_raw_fd()) };
-            frontend
-                .set_vring_call(queue_index, &call_fd)
-                .map_err(|e| {
-                    error!("{}: set_vring_call failed: {:?}", self.device_name, e);
-                    io::Error::other(e)
-                })?;
-            mem::forget(call_fd); // Don't close the fd twice
-
-            // Per QEMU vhost.c: when VHOST_USER_F_PROTOCOL_FEATURES is not negotiated,
-            // the rings start directly in the enabled state, and set_vring_enable will fail.
-            if self.has_protocol_features {
-                frontend
-                    .set_vring_enable(queue_index, true)
-                    .map_err(io::Error::other)?;
-            } else {
-                debug!(
-                    "{}: vring {} already enabled (protocol features not negotiated)",
-                    self.device_name, queue_index
-                );
-            }
-        }
+        self.activated_queues = queues
+            .iter()
+            .map(|device_queue| {
+                let q = &device_queue.queue;
+                ActivatedVringInfo {
+                    size: q.actual_size(),
+                    max_size: q.get_max_size(),
+                    desc_gpa: q.desc_table.0,
+                    avail_gpa: q.avail_ring.0,
+                    used_gpa: q.used_ring.0,
+                    kick_event: Arc::clone(&device_queue.event),
+                }
+            })
+            .collect();
+        let call_fd = unsafe { VhostEventFd::from_raw_fd(vring_call_event.as_raw_fd()) };
+        configure_vrings(
+            &mut frontend,
+            mem,
+            &self.activated_queues,
+            &call_fd,
+            self.has_protocol_features,
+            false,
+        )?;
+        mem::forget(call_fd);
 
         self.vring_call_event = Some(vring_call_event);
 
@@ -619,6 +607,313 @@ impl VhostUserDevice {
         );
 
         Ok(())
+    }
+}
+
+fn configure_vrings(
+    frontend: &mut Frontend,
+    mem: &GuestMemoryMmap,
+    infos: &[ActivatedVringInfo],
+    call_fd: &VhostEventFd,
+    has_protocol_features: bool,
+    resume_from_guest_idx: bool,
+) -> IoResult<()> {
+    for (queue_index, info) in infos.iter().enumerate() {
+        let avail_base = if resume_from_guest_idx {
+            // For these immediate-add_used rings the old backend's avail read
+            // cursor (next_avail) equals the used write index (`used.idx`):
+            // every popped chain was returned to used_ring in order. Using
+            // `avail.idx` would skip guest-posted buffers that nobody consumed.
+            let used_host = mem
+                .get_host_address(Address::new(info.used_gpa))
+                .map_err(|_| {
+                    io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("used ring GPA 0x{:x} outside guest memory", info.used_gpa),
+                    )
+                })? as *const u8;
+            u16::from_le(unsafe {
+                std::ptr::read_volatile(used_host.wrapping_add(2) as *const u16)
+            })
+        } else {
+            0
+        };
+
+        frontend
+            .set_vring_num(queue_index, info.size)
+            .map_err(io::Error::other)?;
+        frontend
+            .set_vring_base(queue_index, avail_base)
+            .map_err(io::Error::other)?;
+
+        let host_va = |gpa: u64| -> IoResult<u64> {
+            mem.get_host_address(Address::new(gpa))
+                .map(|addr| addr as u64)
+                .map_err(|_| {
+                    io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!("GPA 0x{:x} not found in any memory region", gpa),
+                    )
+                })
+        };
+        let vring_config = VringConfigData {
+            flags: 0,
+            queue_max_size: info.max_size,
+            queue_size: info.size,
+            desc_table_addr: host_va(info.desc_gpa)?,
+            used_ring_addr: host_va(info.used_gpa)?,
+            avail_ring_addr: host_va(info.avail_gpa)?,
+            log_addr: None,
+        };
+        frontend
+            .set_vring_addr(queue_index, &vring_config)
+            .map_err(|e| io::Error::other(format!("set_vring_addr failed: {e}")))?;
+
+        let kick_fd = unsafe { VhostEventFd::from_raw_fd(info.kick_event.as_raw_fd()) };
+        let kick_res = frontend.set_vring_kick(queue_index, &kick_fd);
+        mem::forget(kick_fd);
+        kick_res.map_err(io::Error::other)?;
+
+        frontend
+            .set_vring_call(queue_index, call_fd)
+            .map_err(io::Error::other)?;
+    }
+
+    if has_protocol_features {
+        for (queue_index, _) in infos.iter().enumerate() {
+            frontend
+                .set_vring_enable(queue_index, true)
+                .map_err(io::Error::other)?;
+        }
+    }
+    Ok(())
+}
+
+impl VhostUserDevice {
+    fn reconfigure_reconnected_frontend(
+        &mut self,
+        frontend: &mut Frontend,
+        mem: &GuestMemoryMmap,
+    ) -> IoResult<()> {
+        frontend.set_owner().map_err(io::Error::other)?;
+        let regions: Vec<VhostUserMemoryRegionInfo> = mem
+            .iter()
+            .filter_map(|region| {
+                let file_offset = region.file_offset()?;
+                Some(VhostUserMemoryRegionInfo {
+                    guest_phys_addr: region.start_addr().raw_value(),
+                    memory_size: region.len(),
+                    userspace_addr: region.as_ptr() as u64,
+                    mmap_offset: file_offset.start(),
+                    mmap_handle: file_offset.file().as_raw_fd(),
+                })
+            })
+            .collect();
+        frontend.set_mem_table(&regions).map_err(io::Error::other)?;
+        let backend_feature_bits = if self.has_protocol_features {
+            self.acked_features | VHOST_USER_F_PROTOCOL_FEATURES
+        } else {
+            self.acked_features
+        };
+        frontend
+            .set_features(backend_feature_bits)
+            .map_err(io::Error::other)?;
+        let call_event = self
+            .vring_call_event
+            .as_ref()
+            .ok_or_else(|| io::Error::other("vring_call_event missing on active device"))?;
+        let call_fd = unsafe { VhostEventFd::from_raw_fd(call_event.as_raw_fd()) };
+        let res = configure_vrings(
+            frontend,
+            mem,
+            &self.activated_queues,
+            &call_fd,
+            self.has_protocol_features,
+            true,
+        );
+        mem::forget(call_fd);
+        res
+    }
+
+    fn handle_frontend_socket_event(
+        &mut self,
+        event: &EpollEvent,
+        event_manager: &mut EventManager,
+    ) {
+        if !self.reconnect_enabled || !self.connected {
+            return;
+        }
+        let fd = self.frontend_socket_fd;
+        let mut byte = 0u8;
+        let peeked = unsafe {
+            libc::recv(
+                fd,
+                (&mut byte as *mut u8).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        // Readable bytes (`peeked > 0`) are backend traffic, not a disconnect:
+        // treat only orderly EOF (0), EPOLLHUP/EPOLLERR or a fatal recv error as
+        // a closed socket so live backends are never torn down on socket input.
+        let closed = peeked == 0
+            || event.event_set().contains(EventSet::HANG_UP)
+            || event.event_set().contains(EventSet::ERROR)
+            || (peeked < 0 && !matches!(errno, Some(libc::EAGAIN) | Some(libc::EINTR)));
+        if !closed {
+            return;
+        }
+
+        self.connected = false;
+        let _ = event_manager.unregister(fd);
+        if let Some(call_event) = &self.vring_call_event {
+            while call_event.read().is_ok() {}
+        }
+        warn!(
+            "{}: vhost-user backend socket disconnected; trying to reconnect to {}",
+            self.device_name,
+            self.socket_path.display()
+        );
+        self.spawn_reconnect_thread();
+    }
+
+    fn spawn_reconnect_thread(&mut self) {
+        let shared = Arc::clone(&self.reconnect_shared);
+        if shared.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        match thread::Builder::new()
+            .name("vhost-user-reconnect".to_owned())
+            .spawn(move || {
+                let started = Instant::now();
+                let mut handed_off = false;
+                while !shared.cancelled.load(Ordering::SeqCst) {
+                    if let Ok(stream) = UnixStream::connect(&shared.socket_path) {
+                        *shared.pending_stream.lock().unwrap() = Some(stream);
+                        let _ = shared.reconnect_evt.write(1);
+                        handed_off = true;
+                        break;
+                    }
+                    if started.elapsed() >= RECONNECT_WINDOW {
+                        log::warn!(
+                            "vhost-user backend at {} did not accept a reconnect within {}s",
+                            shared.socket_path.display(),
+                            RECONNECT_WINDOW.as_secs()
+                        );
+                        break;
+                    }
+                    thread::sleep(RECONNECT_RETRY_INTERVAL);
+                }
+                if !handed_off {
+                    shared.running.store(false, Ordering::SeqCst);
+                }
+            }) {
+            Ok(_) => {}
+            Err(e) => {
+                error!(
+                    "{}: failed to spawn vhost-user reconnect thread: {e}",
+                    self.device_name
+                );
+                self.reconnect_shared.running.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn complete_frontend_reconnect(&mut self, event_manager: &mut EventManager) {
+        let _ = self.reconnect_shared.reconnect_evt.read();
+        if !self.reconnect_enabled || self.connected || !self.is_activated() {
+            return;
+        }
+        let stream = self.reconnect_shared.pending_stream.lock().unwrap().take();
+        let Some(stream) = stream else {
+            return;
+        };
+        let _ = stream.set_read_timeout(Some(RECONNECT_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(RECONNECT_IO_TIMEOUT));
+        let queue_sizes_vec: Vec<u16> = self.queue_configs.iter().map(|q| q.size).collect();
+        let (mut new_frontend, avail_features, has_protocol_features, _, queue_configs) =
+            match negotiate_frontend(stream, self.requested_num_queues, &queue_sizes_vec) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    warn!(
+                        "{}: reconnect handshake failed: {e}; will retry",
+                        self.device_name
+                    );
+                    self.reconnect_shared.running.store(false, Ordering::SeqCst);
+                    self.spawn_reconnect_thread();
+                    return;
+                }
+            };
+        let queues_match = queue_configs.len() == self.queue_configs.len();
+        if avail_features != self.avail_features
+            || has_protocol_features != self.has_protocol_features
+            || !queues_match
+        {
+            warn!(
+                "{}: reconnected backend features/queues differ from guest acked device; refusing reconnect",
+                self.device_name
+            );
+            self.reconnect_shared.running.store(false, Ordering::SeqCst);
+            return;
+        }
+        let mem = match &self.device_state {
+            DeviceState::Activated(mem, _) => mem.clone(),
+            DeviceState::Inactive => return,
+        };
+        if let Err(e) = self.reconfigure_reconnected_frontend(&mut new_frontend, &mem) {
+            warn!(
+                "{}: failed to reconfigure vhost-user rings on reconnect: {e}",
+                self.device_name
+            );
+            self.reconnect_shared.running.store(false, Ordering::SeqCst);
+            self.spawn_reconnect_thread();
+            return;
+        }
+
+        // Look up our subscriber via `reconnect_evt`: it is registered in this
+        // same EventManager and is firing this very callback (`activate_evt` is
+        // unregistered after initial activation and must not be used here).
+        let new_fd = new_frontend.as_raw_fd();
+        let subscriber =
+            match event_manager.subscriber(self.reconnect_shared.reconnect_evt.as_raw_fd()) {
+                Ok(sub) => sub,
+                Err(e) => {
+                    error!(
+                        "{}: no event subscriber for reconnect event: {e:?}",
+                        self.device_name
+                    );
+                    self.reconnect_shared.running.store(false, Ordering::SeqCst);
+                    return;
+                }
+            };
+        let old_fd = self.frontend_socket_fd;
+        if old_fd >= 0 {
+            let _ = event_manager.unregister(old_fd);
+        }
+        *self.frontend.lock().unwrap() = new_frontend;
+        self.frontend_socket_fd = new_fd;
+        self.connected = true;
+        if let Some(call_event) = &self.vring_call_event {
+            while call_event.read().is_ok() {}
+        }
+        if let Err(e) = event_manager.register(
+            new_fd,
+            EpollEvent::new(EventSet::IN, new_fd as u64),
+            subscriber,
+        ) {
+            error!(
+                "{}: failed to register reconnected socket fd: {e:?}",
+                self.device_name
+            );
+            self.connected = false;
+        }
+        self.reconnect_shared.running.store(false, Ordering::SeqCst);
+        info!(
+            "{}: reconnected vhost-user frontend to {}",
+            self.device_name,
+            self.socket_path.display()
+        );
     }
 }
 
@@ -651,6 +946,7 @@ impl VirtioDevice for VhostUserDevice {
         // Fetch config from backend on every read (same as QEMU/crosvm)
         // No caching to avoid invalidation issues
         if self.has_protocol_features
+            && self.connected
             && let Ok(mut frontend) = self.frontend.lock()
         {
             match frontend.get_config(
@@ -688,7 +984,7 @@ impl VirtioDevice for VhostUserDevice {
     }
 
     fn write_config(&mut self, offset: u64, data: &[u8]) {
-        if !self.has_protocol_features {
+        if !self.has_protocol_features || !self.connected {
             debug!(
                 "{}: config write at offset {} skipped (no protocol features)",
                 self.device_name, offset
@@ -768,6 +1064,11 @@ impl VirtioDevice for VhostUserDevice {
 
         self.vring_call_event = None;
         self.gpu_socket = None;
+        self.connected = false;
+        self.frontend_socket_fd = -1;
+        self.reconnect_shared
+            .cancelled
+            .store(true, Ordering::SeqCst);
         self.backend_req_handler = None;
         self.device_state = DeviceState::Inactive;
         true
@@ -1343,7 +1644,9 @@ impl VhostUserDevice {
             return;
         }
 
-        if let DeviceState::Activated(_, ref interrupt) = self.device_state {
+        if self.connected
+            && let DeviceState::Activated(_, ref interrupt) = self.device_state
+        {
             debug!(
                 "{}: interrupt received from backend, signaling guest",
                 self.device_name
@@ -1481,6 +1784,16 @@ impl Subscriber for VhostUserDevice {
             .map(|h| h.as_raw_fd())
             .unwrap_or(-1);
 
+        let reconnect_fd = self.reconnect_shared.reconnect_evt.as_raw_fd();
+        if self.reconnect_enabled && source == reconnect_fd {
+            self.complete_frontend_reconnect(event_manager);
+            return;
+        }
+        if self.reconnect_enabled && source == self.frontend_socket_fd {
+            self.handle_frontend_socket_event(event, event_manager);
+            return;
+        }
+
         if self.is_activated() {
             match source {
                 _ if source == vring_call_fd => self.handle_vring_call_event(event),
@@ -1504,9 +1817,30 @@ impl Subscriber for VhostUserDevice {
     }
 
     fn interest_list(&self) -> Vec<EpollEvent> {
-        vec![EpollEvent::new(
+        let mut list = vec![EpollEvent::new(
             EventSet::IN,
             self.activate_evt.as_raw_fd() as u64,
-        )]
+        )];
+        if self.reconnect_enabled {
+            list.push(EpollEvent::new(
+                EventSet::IN,
+                self.reconnect_shared.reconnect_evt.as_raw_fd() as u64,
+            ));
+            if self.frontend_socket_fd >= 0 {
+                list.push(EpollEvent::new(
+                    EventSet::IN,
+                    self.frontend_socket_fd as u64,
+                ));
+            }
+        }
+        list
+    }
+}
+
+impl Drop for VhostUserDevice {
+    fn drop(&mut self) {
+        self.reconnect_shared
+            .cancelled
+            .store(true, Ordering::SeqCst);
     }
 }

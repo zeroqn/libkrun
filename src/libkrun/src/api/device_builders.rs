@@ -2332,6 +2332,7 @@ pub struct VhostUserDevice {
     num_queues: u16,
     queue_sizes: Vec<u16>,
     backend: Option<DisplayBackend>,
+    reconnect: bool,
 }
 
 #[cfg_attr(
@@ -2372,12 +2373,20 @@ impl VhostUserDevice {
             num_queues,
             queue_sizes: queue_sizes.to_vec(),
             backend: None,
+            reconnect: false,
         })
     }
 
     /// Set the display backend for this device (for vhost-user GPU devices).
     pub fn set_display_backend(&mut self, backend: DisplayBackend) {
         self.backend = Some(backend);
+    }
+
+    /// Enable reconnecting to the backend socket if the connection drops while
+    /// the VM keeps running. Off by default.
+    #[cfg_attr(feature = "ffi", ffier(skip))]
+    pub fn set_reconnect(&mut self, enabled: bool) {
+        self.reconnect = enabled;
     }
 }
 
@@ -2414,6 +2423,8 @@ impl<'a> AttachDevice<'a> for VhostUserDevice {
             display_backend,
         )
         .map_err(|e| VmmError::Internal(format!("vhost-user: {e}")))?;
+        let mut device = device;
+        device.set_reconnect_enabled(self.reconnect);
         let inner = Arc::new(Mutex::new(device));
         ctx.subscribe_events(inner.clone())?;
         ctx.register(&self.name, inner)
